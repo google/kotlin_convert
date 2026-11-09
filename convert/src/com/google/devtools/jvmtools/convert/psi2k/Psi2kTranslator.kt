@@ -23,7 +23,6 @@ import com.google.devtools.jvmtools.analysis.State
 import com.google.devtools.jvmtools.analysis.UAnalysis
 import com.google.devtools.jvmtools.analysis.canCompleteNormally
 import com.google.devtools.jvmtools.analysis.nullness.Nullness
-import com.google.devtools.jvmtools.analysis.nullness.NullnessAnalysis.nullness
 import com.google.devtools.jvmtools.analysis.nullness.hasNullableAnno
 import com.google.devtools.jvmtools.analysis.nullness.hasNullableBound
 import com.google.devtools.jvmtools.analysis.nullness.indicatesNonNull
@@ -31,7 +30,6 @@ import com.google.devtools.jvmtools.analysis.nullness.indicatesNullable
 import com.google.devtools.jvmtools.analysis.nullness.isInNullMarkedScope
 import com.google.devtools.jvmtools.analysis.nullness.isNonNullAnno
 import com.google.devtools.jvmtools.analysis.nullness.isNullableAnno
-import com.google.devtools.jvmtools.analysis.nullness.returnValueNullness
 import com.intellij.java.syntax.parser.JavaKeywords
 import com.intellij.lang.java.JavaLanguage
 import com.intellij.psi.JavaElementVisitor
@@ -148,7 +146,6 @@ import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.psiUtil.getParentOfType
 import org.jetbrains.kotlin.psi.psiUtil.getParentOfTypes2
-import org.jetbrains.uast.UElement
 import org.jetbrains.uast.UExpression
 import org.jetbrains.uast.UFile
 import org.jetbrains.uast.ULambdaExpression
@@ -160,11 +157,14 @@ import org.jetbrains.uast.toUElementOfType
 
 /** Translates the receiver file to Kotlin and returns the resulting text. */
 fun UFile.translateToKotlin(): String {
-  val nullnessResults = nullness()
-  return sourcePsi.translateToKotlin { nullnessResults[it] }
+  val (nullness, refinedOverrides) = analyzeNullnessWithRefinedOverrides()
+  return sourcePsi.translateToKotlin(nullness, refinedOverrides)
 }
 
-private fun PsiFile.translateToKotlin(nullness: (CfgRoot) -> UAnalysis<State<Nullness>>): String {
+private fun PsiFile.translateToKotlin(
+  nullness: (CfgRoot) -> UAnalysis<State<Nullness>>,
+  refinedOverrides: Set<PsiMethod>,
+): String {
   require(
     language == JavaLanguage.INSTANCE && name != "package-info.java" && name != "module-info.java"
   ) {
@@ -172,7 +172,7 @@ private fun PsiFile.translateToKotlin(nullness: (CfgRoot) -> UAnalysis<State<Nul
   }
   val result = StringBuilder()
   val visitedNodes = mutableMapOf<PsiElement, String>()
-  accept(Psi2kTranslator(PsiTranslationOutput(result), visitedNodes, nullness))
+  accept(Psi2kTranslator(PsiTranslationOutput(result), visitedNodes, nullness, refinedOverrides))
 
   // Make sure we translated all nodes, and no additional nodes
   val allNodes = mutableSetOf<PsiElement>()
@@ -250,6 +250,7 @@ private open class Psi2kTranslator(
   private val data: PsiTranslationOutput,
   private val seen: MutableMap<PsiElement, String>,
   private val nullness: (CfgRoot) -> UAnalysis<State<Nullness>>,
+  private val refinedOverrides: Set<PsiMethod> = emptySet(),
 ) : JavaElementVisitor() {
   /**
    * Helper for [skipRecursive] that recursively marks nodes as [seen] and copies comments and
@@ -362,7 +363,7 @@ private open class Psi2kTranslator(
     val buffer = StringBuilder()
     val companion = StringBuilder()
     val seen = mutableMapOf<PsiElement, String>()
-    return object : InterceptingTranslator(buffer, companion, seen, nullness) {
+    return object : InterceptingTranslator(buffer, companion, seen, nullness, refinedOverrides) {
       override fun acceptResult(mapping: InterceptingTranslator.() -> String) {
         this@Psi2kTranslator.data.append(this.mapping())
         for ((k, v) in seen) {
@@ -652,7 +653,7 @@ private open class Psi2kTranslator(
     seen(node)
 
     val companionOut = StringBuilder()
-    with(Psi2kTranslator(data.withCompanion(companionOut), seen, nullness)) {
+    with(Psi2kTranslator(data.withCompanion(companionOut), seen, nullness, refinedOverrides)) {
       node
         .children()
         .takeWhile { it != node.rBrace }
@@ -710,7 +711,13 @@ private open class Psi2kTranslator(
     node: PsiModifierListOwner,
     block: Psi2kTranslator.() -> Unit,
   ) {
-    with(if (node.isStatic) Psi2kTranslator(data.companion(), seen, nullness) else this) {
+    with(
+      if (node.isStatic) {
+        Psi2kTranslator(data.companion(), seen, nullness, refinedOverrides)
+      } else {
+        this
+      }
+    ) {
       block()
       // Add trailing line feed if we're writing to the companion, since trailing whitespace won't
       // TODO(b/273549101): consider appending the actual whitespace that follows the given node
@@ -1895,7 +1902,7 @@ private open class Psi2kTranslator(
                 // translation. Note we can fall through to subsequent code blocks as well, so just
                 // keep going as long as fallthrough is possible, until we reach the end of the
                 // switch block.
-                with(Psi2kTranslator(data, seen = mutableMapOf(), nullness)) {
+                with(Psi2kTranslator(data, seen = mutableMapOf(), nullness, refinedOverrides)) {
                   var lookahead: PsiElement? = blockElem.nextSibling
                   var inFallthroughBlock = false // wait until first non-PsiSwitchLabelStmt
                   while (lookahead != null && lookahead.tokenOrNull() != "}") {
@@ -2356,17 +2363,19 @@ private open class Psi2kTranslator(
   }
 
   private fun inferredNullableReturn(method: PsiMethod?): Boolean {
-    // Nullness analysis goes by annotations only for non-private methods, so for consistency don't
-    // change non-private method return types based on analysis results.
-    // TODO(b/384955376): use inferred return nullness for non-private methods
-    if (method?.isPrivate != true) return false
-    val uMethod = method.toUElementOfType<UMethod>() ?: return false
-    val nullness = nullness(CfgRoot.of(uMethod))
-    val value =
-      uMethod.returnValueNullness(nullness[uMethod as UElement]) { nullness(CfgRoot.of(it))[it] }
-        ?: Nullness.BOTTOM
-    return Nullness.NULL.implies(value) ||
-      (value == Nullness.PARAMETRIC && method.returnType?.hasNullableBound() != true)
+    if (method == null) return false
+    // Nullness analysis goes by annotations only for non-private methods other than refined
+    // overrides of @Nullable supertype methods, so for consistency don't change other non-private
+    // method return types based on analysis results (b/384955376).
+    if (!method.isPrivate && method !in refinedOverrides) return false
+    if (!method.hasInferredNullableReturnValue(nullness)) return false
+    // A refined override can only return nullable if the same-file methods it overrides do as well
+    // (either directly via inference or through generic substitution).
+    return method.findSuperMethods().none {
+      it in refinedOverrides &&
+        !indicatesNullable(it.substitutedReturnType(method.containingClass)) &&
+        !inferredNullableReturn(it)
+    }
   }
 
   override fun visitTypeParameter(classParameter: PsiTypeParameter) {
@@ -2539,6 +2548,7 @@ private abstract class InterceptingTranslator(
   companion: StringBuilder,
   seen: MutableMap<PsiElement, String>,
   nullness: (CfgRoot) -> UAnalysis<State<Nullness>>,
-) : Psi2kTranslator(PsiTranslationOutput(buffer, companion), seen, nullness) {
+  refinedOverrides: Set<PsiMethod>,
+) : Psi2kTranslator(PsiTranslationOutput(buffer, companion), seen, nullness, refinedOverrides) {
   abstract fun acceptResult(mapping: InterceptingTranslator.() -> String)
 }

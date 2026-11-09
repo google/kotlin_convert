@@ -35,15 +35,19 @@ import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiClassType
 import com.intellij.psi.PsiField
 import com.intellij.psi.PsiLocalVariable
+import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiModifier
 import com.intellij.psi.PsiModifierListOwner
 import com.intellij.psi.PsiParameter
 import com.intellij.psi.PsiPrimitiveType
+import com.intellij.psi.PsiSubstitutor
 import com.intellij.psi.PsiType
 import com.intellij.psi.PsiTypeParameter
 import com.intellij.psi.PsiTypes
 import com.intellij.psi.PsiVariable
+import com.intellij.psi.util.InheritanceUtil
 import com.intellij.psi.util.PsiUtil.extractIterableTypeParameter
+import com.intellij.psi.util.TypeConversionUtil
 import org.jetbrains.uast.UArrayAccessExpression
 import org.jetbrains.uast.UBinaryExpression
 import org.jetbrains.uast.UBinaryExpressionWithType
@@ -77,6 +81,7 @@ import org.jetbrains.uast.UastPrefixOperator
 import org.jetbrains.uast.getParentOfType
 import org.jetbrains.uast.internal.acceptList
 import org.jetbrains.uast.resolveToUElementOfType
+import org.jetbrains.uast.toUElementOfType
 import org.jetbrains.uast.visitor.AbstractUastVisitor
 import org.jetbrains.uast.visitor.UastTypedVisitor
 
@@ -84,17 +89,74 @@ import org.jetbrains.uast.visitor.UastTypedVisitor
 object NullnessAnalysis {
   internal val BOTTOM = State.empty<Nullness>()
 
-  fun UFile.nullness(): InterproceduralResult<CfgRoot, State<Nullness>> {
+  /**
+   * Runs [NullnessAnalysis] interprocedurally over all methods and lambdas in the receiver file.
+   *
+   * @param refinableMethods non-private methods in the receiver file whose return values should be
+   *   inferred from their bodies at call sites (like private methods) instead of trusting their
+   *   annotations. They're analyzed using their declared parameter nullness rather than the
+   *   arguments at each call site, since they can also be called from elsewhere.
+   */
+  fun UFile.nullness(
+    refinableMethods: Set<PsiMethod> = emptySet()
+  ): InterproceduralResult<CfgRoot, State<Nullness>> {
     val result =
       InterproceduralAnalysisBuilder<CfgRoot, State<Nullness>>(BOTTOM) { ctx ->
         fun analyzeLambda(lambda: ULambdaExpression): State<Nullness> =
           ctx.dataflowResult(CfgRoot.of(lambda)).finalResult
+
+        fun refinedReturnNullness(
+          method: UMethod,
+          visited: Set<PsiMethod> = emptySet(),
+        ): Nullness? {
+          val dataflowResult = ctx.dataflowResult(CfgRoot.of(method)).finalResult
+          val inferred =
+            method
+              .returnValueNullness(dataflowResult, ::analyzeLambda)
+              ?.let { it join nullnessFromAnnotation(method.returnType, method) }
+              ?.let {
+                when {
+                  it != Nullness.PARAMETRIC -> it
+                  // Parametric values returned through a type without a nullable bound (e.g.,
+                  // `Object`) can be null, matching PsiMethod.hasInferredNullableReturnValue.
+                  method.returnType?.hasNullableBound() != true -> Nullness.NULLABLE
+                  else -> null
+                }
+              }
+          if (inferred != null && Nullness.NULL.implies(inferred)) {
+            val nextVisited = visited + method.javaPsi
+            val subClass = method.javaPsi.containingClass
+            // A refined override can only return nullable if every refined supermethod it
+            // overrides also returns nullable (either via inference or generic substitution,
+            // matching Psi2kTranslator.inferredNullableReturn).
+            val blockedBySuper =
+              method.javaPsi.findSuperMethods().any { superPsi ->
+                if (
+                  superPsi !in refinableMethods ||
+                    superPsi in nextVisited ||
+                    indicatesNullable(superPsi.substitutedReturnType(subClass))
+                ) {
+                  return@any false
+                }
+                val superU = superPsi.toUElementOfType<UMethod>() ?: return@any false
+                val superNullness = refinedReturnNullness(superU, nextVisited)
+                superNullness == null || !Nullness.NULL.implies(superNullness)
+              }
+            if (blockedBySuper) return null
+          }
+          return inferred
+        }
 
         NullnessTransfer(
           root = ctx.analysisKey.callee.rootNode,
           analyzeLambda = ::analyzeLambda,
           analyzeCallee = callee@{ call, state ->
               val callee = call.resolveToUElementOfType<UMethod>() ?: return@callee null
+              if (callee.javaPsi in refinableMethods) {
+                // TODO(b/384955376): also consider overrides of refinable methods, and analyze
+                // callers in other files consistently with the inferred return nullness
+                return@callee refinedReturnNullness(callee)
+              }
               // Trust annotations for non-private methods for now, since we can't fully analyze
               // their call graphs.
               if (!callee.hasModifierProperty(PsiModifier.PRIVATE)) return@callee null
@@ -264,6 +326,15 @@ object NullnessAnalysis {
       }
     )
     return seen
+  }
+
+  private fun PsiMethod.substitutedReturnType(subClass: PsiClass?): PsiType? {
+    val superClass = containingClass ?: return null
+    if (subClass == null || !InheritanceUtil.isInheritorOrSelf(subClass, superClass, true)) {
+      return null
+    }
+    return TypeConversionUtil.getSuperClassSubstitutor(superClass, subClass, PsiSubstitutor.EMPTY)
+      .substitute(returnType)
   }
 
   private fun Tuple<PsiVariable, Nullness>.addAvailableKeys(
