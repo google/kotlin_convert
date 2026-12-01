@@ -35,6 +35,7 @@ import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiClassType
 import com.intellij.psi.PsiField
 import com.intellij.psi.PsiLocalVariable
+import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiModifier
 import com.intellij.psi.PsiModifierListOwner
 import com.intellij.psi.PsiParameter
@@ -84,7 +85,20 @@ import org.jetbrains.uast.visitor.UastTypedVisitor
 object NullnessAnalysis {
   internal val BOTTOM = State.empty<Nullness>()
 
-  fun UFile.nullness(): InterproceduralResult<CfgRoot, State<Nullness>> {
+  /**
+   * Runs [NullnessAnalysis] interprocedurally over all methods and lambdas in the receiver file.
+   *
+   * @param refinableMethods non-private methods in the receiver file whose return values should be
+   *   inferred from their bodies at call sites (like private methods) instead of trusting their
+   *   annotations. They're analyzed using their declared parameter nullness rather than the
+   *   arguments at each call site, since they can also be called from elsewhere.
+   * @param nullableMethods methods in the receiver file whose return values should be considered
+   *   nullable at call sites regardless of their bodies or annotations.
+   */
+  fun UFile.nullness(
+    refinableMethods: Set<PsiMethod> = emptySet(),
+    nullableMethods: Set<PsiMethod> = emptySet(),
+  ): InterproceduralResult<CfgRoot, State<Nullness>> {
     val result =
       InterproceduralAnalysisBuilder<CfgRoot, State<Nullness>>(BOTTOM) { ctx ->
         fun analyzeLambda(lambda: ULambdaExpression): State<Nullness> =
@@ -95,6 +109,16 @@ object NullnessAnalysis {
           analyzeLambda = ::analyzeLambda,
           analyzeCallee = callee@{ call, state ->
               val callee = call.resolveToUElementOfType<UMethod>() ?: return@callee null
+              if (callee.javaPsi in nullableMethods) return@callee Nullness.NULLABLE
+              if (callee.javaPsi in refinableMethods) {
+                // TODO(b/384955376): also consider overrides of refinable methods, and analyze
+                // callers in other files consistently with the inferred return nullness
+                val dataflowResult = ctx.dataflowResult(CfgRoot.of(callee)).finalResult
+                return@callee callee
+                  .returnValueNullness(dataflowResult, ::analyzeLambda)
+                  .takeIf { it != Nullness.PARAMETRIC }
+                  ?.let { it join nullnessFromAnnotation(callee.returnType, callee) }
+              }
               // Trust annotations for non-private methods for now, since we can't fully analyze
               // their call graphs.
               if (!callee.hasModifierProperty(PsiModifier.PRIVATE)) return@callee null
