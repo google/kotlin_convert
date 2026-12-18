@@ -18,10 +18,12 @@ package com.google.devtools.jvmtools.analysis.nullness
 
 import com.intellij.codeInsight.AnnotationTargetUtil.isTypeAnnotation
 import com.intellij.lang.java.JavaLanguage
+import com.intellij.psi.JavaPsiFacade
 import com.intellij.psi.PsiAnnotation
 import com.intellij.psi.PsiAnnotationOwner
 import com.intellij.psi.PsiCapturedWildcardType
 import com.intellij.psi.PsiClass
+import com.intellij.psi.PsiClassOwner
 import com.intellij.psi.PsiClassType
 import com.intellij.psi.PsiDisjunctionType
 import com.intellij.psi.PsiElement
@@ -40,10 +42,10 @@ import com.intellij.psi.util.parentOfType
 fun hasNullableAnno(owner: PsiModifierListOwner?): Boolean =
   // Kotlin emits declaration annotations only, even though org.jetbrains.annotations.Nullable
   // is a type annotation, so honor type annotations if the owner isn't Java (b/354753804)
-  indicatesNullable(owner?.modifierList, useTypeAnnos = owner?.isJava() != true)
+  indicatesNullable(owner?.modifierList, useTypeAnnos = owner?.isJavaDeclaration() != true)
 
 /** Returns if the receiver is defined in Java. */
-private fun PsiModifierListOwner.isJava() =
+fun PsiModifierListOwner.isJavaDeclaration(): Boolean =
   language == JavaLanguage.INSTANCE &&
     // Language is always Java if defined in binary, so additionally check for Kotlin metadata
     parentOfType<PsiClass>(withSelf = true)?.hasAnnotation("kotlin.Metadata") != true
@@ -149,6 +151,18 @@ fun PsiElement.isInNullMarkedScope(): Boolean {
     }
     parent = parent.parent
   }
-  // TODO(b/308816245): check package and module @Null[Un]Marked
+  val packageName = (parent as? PsiClassOwner)?.packageName
+  if (packageName != null) {
+    val psiPackage = JavaPsiFacade.getInstance(parent.project).findPackage(packageName)
+    if (psiPackage != null) {
+      if (psiPackage.hasAnnotation("org.jspecify.annotations.NullMarked")) {
+        return true
+      }
+      if (psiPackage.hasAnnotation("org.jspecify.annotations.NullUnmarked")) {
+        return false
+      }
+    }
+  }
+  // TODO(b/308816245): check module @Null[Un]Marked
   return false
 }
